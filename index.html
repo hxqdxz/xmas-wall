@@ -178,6 +178,7 @@
   }
   .hang:active { transform: translateY(1px) scale(0.994); filter: brightness(0.98); }
   .hang:disabled { opacity: 0.55; cursor: not-allowed; }
+  .hang.done { filter: saturate(0.55) brightness(0.86); box-shadow: 0 10px 24px rgba(243, 195, 102, 0.12); }
   .note {
     margin: 0; font-size: 11.5px; line-height: 1.8; color: rgba(169, 180, 198, 0.85); text-align: center;
   }
@@ -455,7 +456,7 @@
       <button class="btn ghost" id="msgCancel" type="button">取消</button>
       <button class="btn primary" id="msgSave" type="button">保存</button>
     </div>
-    <p class="hint">保存成功才会真正挂上树，建议看到成功提示再关掉。</p>
+    <p class="hint">一台设备只能挂一条留言；保存成功才会真正挂上树。</p>
   </div>
 </div>
 
@@ -488,7 +489,9 @@
 
   var STORAGE = {
     nickname: 'xmas_nickname_v1',
-    pending: 'xmas_pending_v1'
+    pending: 'xmas_pending_v1',
+    device: 'xmas_device_id_v1',
+    submitted: 'xmas_submitted_v1'
   };
 
   var state = {
@@ -497,7 +500,8 @@
     pending: [],
     submitting: false,
     loading: true,
-    loadError: null
+    loadError: null,
+    submitted: null
   };
 
   var $ = function (sel) { return document.querySelector(sel); };
@@ -522,6 +526,46 @@
 
   function savePending(list) {
     try { localStorage.setItem(STORAGE.pending, JSON.stringify(list)); } catch (e) {}
+  }
+
+  /* 同一台设备（同一个浏览器）只允许挂一条：用本机持久 id 当 client_id，
+     服务端的 client_id 唯一约束会兜底；提交过再点按钮会被拦住。 */
+  function getDeviceId() {
+    try {
+      var id = localStorage.getItem(STORAGE.device);
+      if (!id) {
+        id = genId();
+        localStorage.setItem(STORAGE.device, id);
+      }
+      return id;
+    } catch (e) {
+      return genId();
+    }
+  }
+
+  function readSubmitted() {
+    try {
+      var raw = localStorage.getItem(STORAGE.submitted);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  }
+
+  function markSubmitted(info) {
+    try { localStorage.setItem(STORAGE.submitted, JSON.stringify(info || {})); } catch (e) {}
+    state.submitted = info || {};
+    updateHangButton();
+  }
+
+  function updateHangButton() {
+    var btn = $('#hangBtn');
+    if (!btn) return;
+    if (state.submitted) {
+      btn.textContent = '你已经挂过留言了';
+      btn.classList.add('done');
+    } else {
+      btn.textContent = '挂上你想留言的话';
+      btn.classList.remove('done');
+    }
   }
 
   function setBanner(text) {
@@ -636,6 +680,7 @@
         return postMessage(item).then(function () {
           state.pending = state.pending.filter(function (x) { return x.client_id !== item.client_id; });
           savePending(state.pending);
+          if (!DEMO) markSubmitted({ nickname: item.nickname, time: item.created_at });
         }).catch(function () { /* 保留待补发 */ });
       });
     });
@@ -936,6 +981,11 @@
 
   function submitMessage() {
     if (state.submitting) return;
+    if (state.submitted) {
+      closeMsgModal();
+      toast('这台设备已经挂过一条留言啦，去树上找找你的名字吧', 3000);
+      return;
+    }
     var text = $('#msgInput').value.replace(/\r\n/g, '\n').trim();
     var err = $('#msgErr');
     err.classList.remove('show');
@@ -950,13 +1000,14 @@
     $('#msgSave').textContent = '正在挂上…';
 
     var item = {
-      client_id: genId(),
+      client_id: getDeviceId(),
       nickname: state.nickname,
       content: text,
       created_at: new Date().toISOString()
     };
 
     function finishSuccess() {
+      if (!DEMO) markSubmitted({ nickname: item.nickname, time: item.created_at });
       state.submitting = false;
       $('#msgSave').disabled = false;
       $('#msgSave').textContent = '保存';
@@ -964,6 +1015,20 @@
       updateCount();
       closeMsgModal();
       toast('你的圣诞留言已经被挂到树上', 3200);
+      loadNames();
+    }
+
+    function finishDuplicate() {
+      state.pending = readPending().filter(function (x) { return x.client_id !== item.client_id; });
+      savePending(state.pending);
+      if (!DEMO) markSubmitted({ nickname: item.nickname, time: item.created_at });
+      state.submitting = false;
+      $('#msgSave').disabled = false;
+      $('#msgSave').textContent = '保存';
+      $('#msgInput').value = '';
+      updateCount();
+      closeMsgModal();
+      toast('这台设备已经挂过一条留言啦，去树上找找你的名字吧', 3600);
       loadNames();
     }
 
@@ -987,12 +1052,13 @@
     state.pending.push(item);
     savePending(state.pending);
 
-    postMessage(item).then(function () {
+    postMessage(item).then(function (r) {
       state.pending = readPending().filter(function (x) { return x.client_id !== item.client_id; });
       savePending(state.pending);
       if (state.pending.length) setBanner('还有 ' + state.pending.length + ' 条留言没送到。');
       else setBanner('');
-      finishSuccess();
+      if (r && r.duplicate) finishDuplicate();
+      else finishSuccess();
     }).catch(function (e) {
       finishFail((e && e.message ? e.message : '保存失败') + '。点重试可以再发一次，文字不会丢。');
     });
@@ -1122,6 +1188,10 @@
   /* ---------------- 事件 ---------------- */
   function bindEvents() {
     $('#hangBtn').addEventListener('click', function () {
+      if (state.submitted) {
+        toast('这台设备已经挂过一条留言啦，去树上找找你的名字吧', 3000);
+        return;
+      }
       ensureNickname(openMsgModal);
     });
     $('#namesBtn').addEventListener('click', openNamesModal);
@@ -1175,7 +1245,9 @@
       if (nm) state.nickname = decodeURIComponent(nm[1]);
     }
     state.pending = readPending();
+    state.submitted = readSubmitted();
     renderYou();
+    updateHangButton();
 
     if (!state.nickname) {
       openNameModal();
